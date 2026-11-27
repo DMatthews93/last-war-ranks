@@ -36,7 +36,8 @@ input[type=text]{font:inherit;background:var(--input);color:var(--text);border:1
 #status{margin-top:12px;color:var(--muted);font-size:14px;min-height:20px}
 progress{width:100%;height:8px;margin-top:8px;accent-color:var(--accent)}
 #thumbs{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
-#thumbs img{height:64px;border-radius:4px;border:1px solid var(--line)}
+#thumbs img,#thumbs video{height:64px;border-radius:4px;border:1px solid var(--line)}
+select{font:inherit;background:var(--input);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 6px}
 .warn{background:var(--warn-bg);color:var(--warn);border-radius:8px;padding:8px 12px;margin:0 0 10px;font-size:14px}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:4px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
@@ -63,17 +64,22 @@ details summary{cursor:pointer;color:var(--muted);font-size:14px}
 
   <section class="panel">
     <div id="drop" tabindex="0">
-      <strong>Drop screenshots here, click to choose, or paste (Ctrl+V)</strong>
-      <span>Any order is fine. Overlapping screenshots are de-duplicated by rank.</span>
+      <strong>Drop screenshots or a screen recording here, click to choose, or paste (Ctrl+V)</strong>
+      <span>Any order is fine. Overlapping screenshots and video frames are de-duplicated by rank.</span>
     </div>
-    <input id="file" type="file" accept="image/*" multiple hidden>
+    <input id="file" type="file" accept="image/*,video/*,.mov,.mp4" multiple hidden>
     <div id="thumbs"></div>
     <div class="row" style="margin-top:12px">
       <button class="primary" id="run" disabled>Extract text</button>
       <button id="clear">Clear all</button>
       <label>Known alliance tags <input type="text" id="tags" value="tGC, T3S, kLG" size="22"></label>
       <label><input type="checkbox" id="cjk" checked> Korean / Japanese / Chinese names</label>
+      <label>Video: read a frame every <select id="step"><option value="0.3">0.3s</option><option value="0.5" selected>0.5s</option><option value="1">1s</option></select></label>
     </div>
+    <details style="margin-top:10px">
+      <summary>Tips for screen recordings</summary>
+      <p style="color:var(--muted);font-size:14px;margin:8px 0 0">Start Screen Recording from Control Centre, open the leaderboard and scroll <em>slowly</em> (about one screen per second) from the top to the bottom, then stop. If you scrolled fast, choose 0.3s. If it comes from Google Photos, download the original first (open the video, then Shift+D), then drop the file here.</p>
+    </details>
     <div id="status"></div>
     <progress id="prog" value="0" max="1" hidden></progress>
   </section>
@@ -119,13 +125,62 @@ document.addEventListener('paste', e => {
 });
 function addFiles(list) {
   for (const f of list) {
-    if (!f.type.startsWith('image/')) continue;
+    const isVideo = f.type.startsWith('video/') || /\.(mov|mp4|m4v|webm)$/i.test(f.name);
+    if (!isVideo && !f.type.startsWith('image/')) continue;
     const url = URL.createObjectURL(f);
-    files.push({ name: f.name, url });
-    const t = document.createElement('img'); t.src = url; t.title = f.name; $('thumbs').appendChild(t);
+    files.push({ name: f.name, url, video: isVideo });
+    const t = document.createElement(isVideo ? 'video' : 'img');
+    t.src = url; t.title = f.name; if (isVideo) { t.muted = true; t.preload = 'metadata'; }
+    $('thumbs').appendChild(t);
   }
   $('run').disabled = !files.length;
-  setStatus(files.length ? `${files.length} screenshot${files.length > 1 ? 's' : ''} ready.` : '');
+  const nv = files.filter(f => f.video).length, ni = files.length - nv;
+  const parts = [];
+  if (ni) parts.push(`${ni} screenshot${ni > 1 ? 's' : ''}`);
+  if (nv) parts.push(`${nv} video${nv > 1 ? 's' : ''}`);
+  setStatus(files.length ? `${parts.join(' and ')} ready.` : '');
+}
+
+// Pull frames out of a screen recording. Frames that barely changed since the last
+// one we kept (scrolling paused) are skipped so we don't OCR the same view twice.
+async function videoFrames(f, onFrame, onProgress) {
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = f.url;
+  await new Promise((ok, bad) => {
+    v.onloadeddata = ok;
+    v.onerror = () => bad(new Error(`Your browser can't play "${f.name}". If it's an iPhone .mov in HEVC, try Chrome or Edge, or set iPhone Settings → Camera → Formats → Most Compatible before recording.`));
+  });
+  if (!isFinite(v.duration)) {   // some recorders don't store a duration: seek to the end to find it
+    await new Promise(ok => { v.ondurationchange = () => isFinite(v.duration) && ok(); v.currentTime = 1e9; setTimeout(ok, 5000); });
+  }
+  const W = v.videoWidth, H = v.videoHeight, dur = v.duration;
+  if (!W || !isFinite(dur)) throw new Error(`Couldn't read video "${f.name}".`);
+  const step = Number($('step').value) || 0.5;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const cx = c.getContext('2d', { willReadFrequently: true });
+  const sw = 48, sh = Math.round(48 * H / W), sc = document.createElement('canvas'); sc.width = sw; sc.height = sh;
+  const sx = sc.getContext('2d', { willReadFrequently: true });
+  let prev = null, kept = 0;
+  const times = [];
+  for (let t = 0.05; t < dur - step / 2; t += step) times.push(t);
+  times.push(Math.max(0, dur - 0.1));   // always include the very end of the recording
+  for (const t of times) {
+    await new Promise(ok => { v.onseeked = ok; v.currentTime = t; });
+    sx.drawImage(v, 0, 0, sw, sh);
+    const small = sx.getImageData(0, 0, sw, sh).data;
+    let diff = 0;
+    if (prev) { for (let i = 0; i < small.length; i += 4) diff += Math.abs(small[i] - prev[i]) + Math.abs(small[i+1] - prev[i+1]); diff /= (small.length / 4); }
+    onProgress(t / dur);
+    if (prev && diff < 3) continue;
+    prev = small;
+    cx.drawImage(v, 0, 0, W, H);
+    const frame = document.createElement('canvas'); frame.width = W; frame.height = H;
+    frame.getContext('2d').drawImage(c, 0, 0);
+    kept++;
+    await onFrame(frame, `${f.name} @ ${t.toFixed(1)}s`);
+  }
+  v.removeAttribute('src'); v.load();
+  return kept;
 }
 $('clear').onclick = () => {
   files.forEach(f => URL.revokeObjectURL(f.url)); files.length = 0; rows = [];
@@ -269,8 +324,10 @@ function fmtPower(s) {
 }
 
 async function processImage(f, w, known) {
-  const img = await loadImg(f.url);
-  const W = img.naturalWidth, H = img.naturalHeight;
+  return processSource(await loadImg(f.url), f.name, w, known);
+}
+async function processSource(img, srcName, w, known) {
+  const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(img, 0, 0);
   const cards = findCards(ctx, W, H);
@@ -305,7 +362,7 @@ async function processImage(f, w, known) {
     const rankNum = parseInt((r.data.text.match(/\d+/) || [''])[0], 10);
     return { ocrRank: isNaN(rankNum) ? null : rankNum, rankConf: r.data.confidence,
              alliance: nm.alliance, name: nm.name, power,
-             score: nm.conf + (partial ? -40 : 0), unsure: nm.conf < 70, crop: preview.toDataURL('image/jpeg', 0.7), src: f.name };
+             score: nm.score + (partial ? -40 : 0), unsure: nm.conf < 70, crop: preview.toDataURL('image/jpeg', 0.7), src: srcName };
   }));
 
   // Ranks are consecutive top-to-bottom within one screenshot: vote on the offset so a
@@ -324,18 +381,38 @@ $('run').onclick = async () => {
     const w = await getWorkers($('cjk').checked);
     const known = $('tags').value.split(/[,\s]+/).filter(Boolean);
     const all = [];
+    const errors = [];
     for (let i = 0; i < files.length; i++) {
-      setStatus(`Reading screenshot ${i + 1} of ${files.length}…`);
-      try { all.push(...await processImage(files[i], w, known)); }
-      catch (e) { console.error(e); }
+      const f = files[i];
+      try {
+        if (f.video) {
+          let n = 0;
+          await videoFrames(f, async (frame) => {
+            n++; setStatus(`Video ${f.name}: reading frame ${n}…`);
+            all.push(...await processSource(frame, f.name, w, known));
+          }, p => prog.value = i + p);
+        } else {
+          setStatus(`Reading screenshot ${i + 1} of ${files.length}…`);
+          all.push(...await processImage(f, w, known));
+        }
+      } catch (e) { console.error(e); errors.push(e.message); }
       prog.value = i + 1;
     }
-    // de-duplicate by rank, keep the clearest read
-    const byRank = new Map(), unranked = [];
+    // De-duplicate by rank. The same player is often read several times (overlapping
+    // screenshots, many video frames): take the power most reads agree on, then the
+    // clearest name among those reads.
+    const groups = new Map(), unranked = [];
     for (const r of all) {
       if (r.rank == null) { unranked.push(r); continue; }
-      const cur = byRank.get(r.rank);
-      if (!cur || r.score > cur.score) byRank.set(r.rank, r);
+      if (!groups.has(r.rank)) groups.set(r.rank, []);
+      groups.get(r.rank).push(r);
+    }
+    const byRank = new Map();
+    for (const [rank, list] of groups) {
+      const tally = {}; list.forEach(r => { if (r.power) tally[r.power] = (tally[r.power] || 0) + 1 + (r.score > 0 ? 0.01 : 0); });
+      const pw = Object.entries(tally).sort((a, b) => b[1] - a[1])[0]?.[0];
+      const pool = pw ? list.filter(r => r.power === pw) : list;
+      byRank.set(rank, pool.sort((a, b) => b.score - a.score)[0]);
     }
     // also learn tags that appear often in this batch
     const counts = {}; all.forEach(r => { if (r.alliance) counts[r.alliance] = (counts[r.alliance] || 0) + 1; });
@@ -343,8 +420,8 @@ $('run').onclick = async () => {
     const tagList = [...known, ...learned];
     rows = [...[...byRank.values()].sort((a, b) => a.rank - b.rank), ...unranked]
       .map(r => ({ rank: r.rank ?? '', alliance: normalizeTag(r.alliance, tagList), name: r.name, power: r.power, crop: r.crop, unsure: r.unsure }));
-    setStatus(`Done: ${rows.length} players from ${files.length} screenshot${files.length > 1 ? 's' : ''}. Check the highlighted rows and fix anything by clicking the text.`);
-    render();
+    setStatus((errors.length ? errors.join(' ') + ' ' : '') + `Done: ${rows.length} players found. Check the highlighted rows and fix anything by clicking the text.`);
+    if (rows.length) render();
   } catch (e) {
     console.error(e); setStatus('Something went wrong: ' + e.message);
   } finally { $('run').disabled = !files.length; prog.hidden = true; }
