@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ranking Extractor</title>
+<style>
+:root{
+  --bg:#f4f5f8; --panel:#ffffff; --text:#1d2230; --muted:#667085; --line:#dde1ea;
+  --accent:#3b5bdb; --accent-text:#fff; --warn-bg:#fff4e5; --warn:#b54708; --bad-bg:#fdecec; --bad:#b42318;
+  --ok:#067647; --input:#fbfcfe;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#14161c; --panel:#1c1f27; --text:#e6e8ee; --muted:#9aa3b5; --line:#2c313d;
+    --accent:#6d8cff; --accent-text:#0b0d12; --warn-bg:#3a2a12; --warn:#f5b45a; --bad-bg:#3d1a1a; --bad:#ff8a80;
+    --ok:#5fd39a; --input:#151820;
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1100px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:22px;margin:0 0 4px}
+p.sub{margin:0 0 18px;color:var(--muted)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+#drop{border:2px dashed var(--line);border-radius:12px;padding:28px 16px;text-align:center;cursor:pointer;transition:border-color .15s}
+#drop.over{border-color:var(--accent)}
+#drop strong{display:block;font-size:16px;margin-bottom:4px}
+#drop span{color:var(--muted)}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+button{font:inherit;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:8px 14px;border-radius:8px;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text);font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+label{color:var(--muted);font-size:14px}
+input[type=text]{font:inherit;background:var(--input);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
+#status{margin-top:12px;color:var(--muted);font-size:14px;min-height:20px}
+progress{width:100%;height:8px;margin-top:8px;accent-color:var(--accent)}
+#thumbs{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+#thumbs img{height:64px;border-radius:4px;border:1px solid var(--line)}
+.warn{background:var(--warn-bg);color:var(--warn);border-radius:8px;padding:8px 12px;margin:0 0 10px;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:4px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.03em}
+td input{width:100%;font:inherit;background:transparent;color:var(--text);border:1px solid transparent;border-radius:4px;padding:4px 6px}
+td input:hover{border-color:var(--line)} td input:focus{border-color:var(--accent);outline:none;background:var(--input)}
+td.rank input{width:58px} td.ally input{width:70px} td.power input{width:130px;font-variant-numeric:tabular-nums;text-align:right}
+td.crop img{display:block;height:34px;max-width:320px;border-radius:3px}
+tr.flag td{background:var(--bad-bg)}
+td input.unsure{background:var(--warn-bg);color:var(--warn)}
+tr.flag td.power input{color:var(--bad);font-weight:600}
+td.del button{padding:2px 8px;font-size:13px}
+.tablewrap{overflow-x:auto}
+textarea{width:100%;min-height:160px;font:13px/1.4 ui-monospace,Consolas,monospace;background:var(--input);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px}
+.copied{color:var(--ok);font-size:14px}
+details summary{cursor:pointer;color:var(--muted);font-size:14px}
+@media (max-width:700px){ td.crop{display:none} }
+</style>
+</head>
+<body>
+<main>
+  <h1>Ranking Extractor</h1>
+  <p class="sub">Drop in leaderboard screenshots and get Rank / Alliance / Name / Power as copy-pasteable text. Everything runs in your browser, so nothing is uploaded.</p>
+
+  <section class="panel">
+    <div id="drop" tabindex="0">
+      <strong>Drop screenshots here, click to choose, or paste (Ctrl+V)</strong>
+      <span>Any order is fine. Overlapping screenshots are de-duplicated by rank.</span>
+    </div>
+    <input id="file" type="file" accept="image/*" multiple hidden>
+    <div id="thumbs"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="run" disabled>Extract text</button>
+      <button id="clear">Clear all</button>
+      <label>Known alliance tags <input type="text" id="tags" value="tGC, T3S, kLG" size="22"></label>
+      <label><input type="checkbox" id="cjk" checked> Korean / Japanese / Chinese names</label>
+    </div>
+    <div id="status"></div>
+    <progress id="prog" value="0" max="1" hidden></progress>
+  </section>
+
+  <section class="panel" id="results" hidden>
+    <div id="warnings"></div>
+    <div class="row" style="margin-bottom:10px">
+      <button class="primary" id="copy">Copy as table (paste into Excel / Sheets)</button>
+      <button id="csv">Download CSV</button>
+      <span id="copied" class="copied"></span>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Rank</th><th>Alliance</th><th>Name</th><th>Power</th><th>Screenshot</th><th></th></tr></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+    <details style="margin-top:14px">
+      <summary>Plain text (tab-separated)</summary>
+      <textarea id="tsv" readonly></textarea>
+    </details>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+// ---------- state ----------
+const files = [];            // {name, url, img}
+let rows = [];               // {rank, alliance, name, power, crop, score}
+const $ = id => document.getElementById(id);
+
+// ---------- input ----------
+const drop = $('drop'), fileIn = $('file');
+drop.onclick = () => fileIn.click();
+drop.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') fileIn.click(); };
+fileIn.onchange = () => { addFiles(fileIn.files); fileIn.value = ''; };
+['dragenter','dragover'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave','drop'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => addFiles(e.dataTransfer.files));
+document.addEventListener('paste', e => {
+  const imgs = [...e.clipboardData.items].filter(i => i.type.startsWith('image/')).map(i => i.getAsFile());
+  if (imgs.length) addFiles(imgs);
+});
+function addFiles(list) {
+  for (const f of list) {
+    if (!f.type.startsWith('image/')) continue;
+    const url = URL.createObjectURL(f);
+    files.push({ name: f.name, url });
+    const t = document.createElement('img'); t.src = url; t.title = f.name; $('thumbs').appendChild(t);
+  }
+  $('run').disabled = !files.length;
+  setStatus(files.length ? `${files.length} screenshot${files.length > 1 ? 's' : ''} ready.` : '');
+}
+$('clear').onclick = () => {
+  files.forEach(f => URL.revokeObjectURL(f.url)); files.length = 0; rows = [];
+  $('thumbs').innerHTML = ''; $('results').hidden = true; $('run').disabled = true; setStatus('');
+};
+try { const s = localStorage.getItem('rx-tags'); if (s) $('tags').value = s; } catch (e) {}
+$('tags').onchange = () => { try { localStorage.setItem('rx-tags', $('tags').value); } catch (e) {} };
+
+function setStatus(s) { $('status').textContent = s; }
+function loadImg(url) { return new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = url; }); }
+
+// ---------- image analysis ----------
+// Find the leaderboard "cards": sample a vertical strip just inside the card's left edge
+// (left of the rank number) and look for runs of card-coloured pixels.
+function findCards(ctx, W, H) {
+  const data = ctx.getImageData(0, 0, W, H).data;
+  const xs = [0.045, 0.055, 0.065].map(f => Math.round(f * W));
+  const isCard = new Array(H);
+  for (let y = 0; y < H; y++) {
+    let votes = 0;
+    for (const x of xs) {
+      const i = (y * W + x) * 4, r = data[i], g = data[i+1], b = data[i+2];
+      const lum = 0.299*r + 0.587*g + 0.114*b, mn = Math.min(r,g,b), mx = Math.max(r,g,b);
+      const nearWhite = mn > 232;                 // page background between cards
+      const tooDark = lum < 135;                  // game UI chrome, borders
+      if (!nearWhite && !tooDark && (mx - mn > 12 || lum < 228)) votes++;
+    }
+    isCard[y] = votes >= 2;
+  }
+  // runs, bridging tiny gaps
+  const runs = []; let start = -1, gap = 0;
+  for (let y = 0; y <= H; y++) {
+    const c = y < H && isCard[y];
+    if (c) { if (start < 0) start = y; gap = 0; }
+    else if (start >= 0) {
+      gap++;
+      if (gap > 3 || y === H) { runs.push([start, y - gap + 1]); start = -1; gap = 0; }
+    }
+  }
+  const full = W * 0.10, max = W * 0.22, partialMin = W * 0.085;
+  return runs.map(([a, b]) => ({ top: a, bottom: b, h: b - a, touchesEdge: a <= 2 || b >= H - 3 }))
+    .filter(r => r.h <= max && (r.h >= full || (r.touchesEdge && r.h >= partialMin)));
+}
+
+function cropCanvas(img, x, y, w, h, scale, mode) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * scale)); c.height = Math.max(1, Math.round(h * scale));
+  const cx = c.getContext('2d', { willReadFrequently: true });
+  cx.imageSmoothingQuality = 'high';
+  cx.drawImage(img, x, y, w, h, 0, 0, c.width, c.height);
+  const d = cx.getImageData(0, 0, c.width, c.height), p = d.data;
+  if (mode === 'outlined') {
+    // Rank numbers: white fill with dark outline. Keep only bright white fill as black ink.
+    for (let i = 0; i < p.length; i += 4) {
+      const ink = Math.min(p[i], p[i+1], p[i+2]) > 236;
+      p[i] = p[i+1] = p[i+2] = ink ? 0 : 255;
+    }
+  } else if (mode === 'bin') {
+    // Otsu threshold: dark (or coloured) text on a light card -> black on white
+    const L = new Float32Array(p.length / 4), hist = new Array(256).fill(0);
+    for (let i = 0, j = 0; i < p.length; i += 4, j++) { L[j] = 0.299*p[i] + 0.587*p[i+1] + 0.114*p[i+2]; hist[L[j] | 0]++; }
+    const total = L.length; let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
+    let sB = 0, wB = 0, best = 0, thr = 128;
+    for (let t = 0; t < 256; t++) {
+      wB += hist[t]; if (!wB) continue; const wF = total - wB; if (!wF) break;
+      sB += t * hist[t]; const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) ** 2;
+      if (v > best) { best = v; thr = t; }
+    }
+    for (let i = 0, j = 0; i < p.length; i += 4, j++) p[i] = p[i+1] = p[i+2] = L[j] <= thr ? 0 : 255;
+  }
+  cx.putImageData(d, 0, 0);
+  if (mode === 'raw') return c;
+  // white margin: Tesseract reads much better when text doesn't touch the edge
+  const pad = Math.round(c.height * 0.35), o = document.createElement('canvas');
+  o.width = c.width + pad * 2; o.height = c.height + pad * 2;
+  const ox = o.getContext('2d'); ox.fillStyle = '#fff'; ox.fillRect(0, 0, o.width, o.height); ox.drawImage(c, pad, pad);
+  return o;
+}
+
+// ---------- OCR ----------
+let workers = null, workersCjk = null;
+async function getWorkers(cjk) {
+  if (workers && workersCjk === cjk) return workers;
+  if (workers) await Promise.all([workers.num.terminate(), workers.name.terminate()]);
+  const n = Math.max(1, Math.min(3, (navigator.hardwareConcurrency || 4) >> 1));
+  const num = Tesseract.createScheduler(), name = Tesseract.createScheduler();
+  const langs = cjk ? 'eng+kor+jpn+chi_sim' : 'eng';
+  setStatus(cjk ? 'Loading text recognition (first time downloads ~25 MB of language data, then it is cached)…' : 'Loading text recognition…');
+  const jobs = [];
+  for (let i = 0; i < n; i++) {
+    jobs.push((async () => {
+      const w = await Tesseract.createWorker('eng', 1);
+      await w.setParameters({ tessedit_char_whitelist: '0123456789,', tessedit_pageseg_mode: '7' });
+      num.addWorker(w);
+    })());
+    jobs.push((async () => {
+      const w = await Tesseract.createWorker(langs, 1);
+      await w.setParameters({ tessedit_pageseg_mode: '7', preserve_interword_spaces: '1' });
+      name.addWorker(w);
+    })());
+  }
+  await Promise.all(jobs);
+  workers = { num, name }; workersCjk = cjk;
+  return workers;
+}
+
+function cleanName(s) {
+  s = s.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  // Tesseract inserts spaces between CJK characters; remove them.
+  const cjk = '\\u3040-\\u30ff\\u3400-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff';
+  s = s.replace(new RegExp(`([${cjk}]) (?=[${cjk}])`, 'g'), '$1');
+  return s;
+}
+function splitAlliance(text) {
+  const m = text.match(/^[^\[\(\{A-Za-z0-9]*[\[\(\{|]\s*([A-Za-z0-9+]{2,5})\s*[\]\)\}|]\s*(.*)$/)
+         || text.match(/^[^A-Za-z0-9]*([A-Za-z0-9+]{3})[\]\)\}|]\s*(.*)$/);
+  if (!m) return { alliance: '', name: text.replace(/^[^\p{L}\p{N}]+/u, '') };
+  return { alliance: m[1], name: m[2].trim() };
+}
+function lev(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+function normalizeTag(tag, known) {
+  if (!tag) return tag;
+  const fix = t => t.toLowerCase().replace(/[+1|i]/g, 't').replace(/0/g, 'o').replace(/5/g, 's');
+  let best = null, bestD = 99;
+  for (const k of known) {
+    const dd = Math.min(lev(tag.toLowerCase(), k.toLowerCase()), lev(fix(tag), fix(k)));
+    if (dd < bestD) { bestD = dd; best = k; }
+  }
+  return best && bestD <= 1 ? best : tag;
+}
+function fmtPower(s) {
+  const digits = (s.match(/[\d,]+/g) || []).sort((a, b) => b.replace(/,/g,'').length - a.replace(/,/g,'').length)[0] || '';
+  const n = digits.replace(/,/g, '');
+  return n ? Number(n).toLocaleString('en-US') : '';
+}
+
+async function processImage(f, w, known) {
+  const img = await loadImg(f.url);
+  const W = img.naturalWidth, H = img.naturalHeight;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(img, 0, 0);
+  const cards = findCards(ctx, W, H);
+  const fullH = cards.filter(k => !k.touchesEdge).map(k => k.h).sort((a, b) => a - b)[0] || W * 0.16;
+
+  const results = await Promise.all(cards.map(async (k) => {
+    const partial = k.h < fullH * 0.92;
+    // If cut off at the top, the card's real top is above the image; anchor bands to the bottom instead.
+    const top = (k.touchesEdge && k.top <= 2 && partial) ? k.bottom - fullH : k.top;
+    const band = (a, b) => { const y0 = Math.max(0, Math.round(top + fullH * a)), y1 = Math.min(H, Math.round(top + fullH * b)); return [y0, Math.max(1, y1 - y0)]; };
+
+    const [ry, rh] = band(0.08, 0.92);
+    const [ny, nh] = band(0.06, 0.52);
+    const [py, ph] = band(0.22, 0.80);
+    const rankC  = cropCanvas(img, W*0.06, ry, W*0.14, rh, 1.2, 'outlined');
+    const nameReads = Promise.all([2, 3].map(s =>
+      w.name.addJob('recognize', cropCanvas(img, W*0.325, ny, W*0.41, nh, s, 'bin')).then(x => {
+        const parts = splitAlliance(cleanName(x.data.text));
+        const tagOk = known.some(t => t.toLowerCase() === parts.alliance.toLowerCase());
+        return { ...parts, conf: x.data.confidence, score: x.data.confidence + (tagOk ? 25 : 0) };
+      })));
+    // Tesseract sometimes returns nothing (or one wrong digit) at a given size, so read
+    // the number at several sizes and take the majority.
+    const powerReads = Promise.all([0.8, 1.8, 2.2, 2.8].map(s =>
+      w.num.addJob('recognize', cropCanvas(img, W*0.733, py, W*0.245, ph, s, 'bin')).then(x => fmtPower(x.data.text))));
+    const preview = cropCanvas(img, W*0.04, Math.max(0, top), W*0.92, Math.min(fullH, H - Math.max(0, top)), 0.45, 'raw');
+
+    const [r, names, reads] = await Promise.all([w.num.addJob('recognize', rankC), nameReads, powerReads]);
+    const nm = names.sort((a, b) => b.score - a.score)[0];
+    const tally = {}; reads.filter(v => v.replace(/,/g, '').length >= 4).forEach(v => tally[v] = (tally[v] || 0) + 1);
+    const power = Object.entries(tally).sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)[0]?.[0] || '';
+    const rankNum = parseInt((r.data.text.match(/\d+/) || [''])[0], 10);
+    return { ocrRank: isNaN(rankNum) ? null : rankNum, rankConf: r.data.confidence,
+             alliance: nm.alliance, name: nm.name, power,
+             score: nm.conf + (partial ? -40 : 0), unsure: nm.conf < 70, crop: preview.toDataURL('image/jpeg', 0.7), src: f.name };
+  }));
+
+  // Ranks are consecutive top-to-bottom within one screenshot: vote on the offset so a
+  // misread (or a medal icon for 1–3) gets fixed by its neighbours.
+  const votes = {};
+  results.forEach((r, i) => { if (r.ocrRank != null && r.ocrRank > 0 && r.ocrRank < 100000) { const o = r.ocrRank - i; votes[o] = (votes[o] || 0) + 1 + r.rankConf / 100; } });
+  const best = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
+  results.forEach((r, i) => { r.rank = best ? Number(best[0]) + i : r.ocrRank; });
+  return results;
+}
+
+$('run').onclick = async () => {
+  $('run').disabled = true;
+  const prog = $('prog'); prog.hidden = false; prog.value = 0; prog.max = files.length;
+  try {
+    const w = await getWorkers($('cjk').checked);
+    const known = $('tags').value.split(/[,\s]+/).filter(Boolean);
+    const all = [];
+    for (let i = 0; i < files.length; i++) {
+      setStatus(`Reading screenshot ${i + 1} of ${files.length}…`);
+      try { all.push(...await processImage(files[i], w, known)); }
+      catch (e) { console.error(e); }
+      prog.value = i + 1;
+    }
+    // de-duplicate by rank, keep the clearest read
+    const byRank = new Map(), unranked = [];
+    for (const r of all) {
+      if (r.rank == null) { unranked.push(r); continue; }
+      const cur = byRank.get(r.rank);
+      if (!cur || r.score > cur.score) byRank.set(r.rank, r);
+    }
+    // also learn tags that appear often in this batch
+    const counts = {}; all.forEach(r => { if (r.alliance) counts[r.alliance] = (counts[r.alliance] || 0) + 1; });
+    const learned = Object.entries(counts).filter(([t, c]) => c >= 3 && !known.some(k => k.toLowerCase() === t.toLowerCase())).map(([t]) => t);
+    const tagList = [...known, ...learned];
+    rows = [...[...byRank.values()].sort((a, b) => a.rank - b.rank), ...unranked]
+      .map(r => ({ rank: r.rank ?? '', alliance: normalizeTag(r.alliance, tagList), name: r.name, power: r.power, crop: r.crop, unsure: r.unsure }));
+    setStatus(`Done: ${rows.length} players from ${files.length} screenshot${files.length > 1 ? 's' : ''}. Check the highlighted rows and fix anything by clicking the text.`);
+    render();
+  } catch (e) {
+    console.error(e); setStatus('Something went wrong: ' + e.message);
+  } finally { $('run').disabled = !files.length; prog.hidden = true; }
+};
+
+// ---------- output ----------
+const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+function render() {
+  $('results').hidden = false;
+  const tb = $('tbody');
+  tb.innerHTML = rows.map((r, i) => `<tr data-i="${i}">
+    <td class="rank"><input data-k="rank" value="${esc(r.rank)}"></td>
+    <td class="ally"><input data-k="alliance" value="${esc(r.alliance)}"></td>
+    <td><input data-k="name" class="${r.unsure ? 'unsure' : ''}" title="${r.unsure ? 'Low confidence, compare with the screenshot strip' : ''}" value="${esc(r.name)}"></td>
+    <td class="power"><input data-k="power" value="${esc(r.power)}"></td>
+    <td class="crop"><img src="${r.crop}" alt=""></td>
+    <td class="del"><button title="Remove row" data-del="${i}">✕</button></td></tr>`).join('');
+  refresh();
+}
+$('tbody').addEventListener('input', e => {
+  const k = e.target.dataset.k; if (!k) return;
+  rows[e.target.closest('tr').dataset.i][k] = e.target.value; refresh();
+});
+$('tbody').addEventListener('click', e => {
+  const d = e.target.dataset.del; if (d == null) return;
+  rows.splice(Number(d), 1); render();
+});
+function refresh() {
+  // flag power that doesn't decrease with rank, and list missing ranks
+  const trs = $('tbody').children, warn = [];
+  const num = s => Number(String(s).replace(/[^\d]/g, '')) || 0;
+  rows.forEach((r, i) => {
+    const prev = rows[i-1], next = rows[i+1];
+    const bad = !r.power || !r.name || (prev && num(prev.power) && num(r.power) > num(prev.power)) || (next && num(next.power) && num(r.power) < num(next.power) && false);
+    trs[i]?.classList.toggle('flag', !!bad);
+  });
+  const ranks = rows.map(r => parseInt(r.rank, 10)).filter(n => !isNaN(n)).sort((a, b) => a - b);
+  const gaps = [];
+  for (let i = 1; i < ranks.length; i++) if (ranks[i] - ranks[i-1] > 1) gaps.push(ranks[i] - ranks[i-1] === 2 ? `${ranks[i-1]+1}` : `${ranks[i-1]+1}–${ranks[i]-1}`);
+  if (ranks.length && ranks[0] > 1) gaps.unshift(ranks[0] === 2 ? '1' : `1–${ranks[0]-1}`);
+  if (gaps.length) warn.push(`Missing ranks: ${gaps.join(', ')} (add screenshots covering these, or ignore if intentional).`);
+  const dup = ranks.filter((n, i) => ranks[i-1] === n);
+  if (dup.length) warn.push(`Duplicate ranks: ${[...new Set(dup)].join(', ')}.`);
+  const unsure = rows.filter(r => r.unsure).length;
+  if (unsure) warn.push(`${unsure} name${unsure > 1 ? 's are' : ' is'} highlighted orange: low confidence (often special characters or Korean/Japanese/Chinese). Compare with the screenshot strip.`);
+  if (rows.some((r, i) => trs[i]?.classList.contains('flag'))) warn.push('Red rows have a missing value, or power higher than the rank above. Usually a misread digit.');
+  $('warnings').innerHTML = warn.map(w => `<div class="warn">${esc(w)}</div>`).join('');
+  $('tsv').value = toTSV();
+}
+function toTSV() {
+  const clean = s => String(s ?? '').replace(/[\t\r\n]+/g, ' ');
+  return ['Rank\tAlliance\tName\tPower', ...rows.map(r => [r.rank, r.alliance, r.name, r.power].map(clean).join('\t'))].join('\n');
+}
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(toTSV()); }
+  catch (e) { const t = $('tsv'); t.closest('details').open = true; t.select(); document.execCommand('copy'); }
+  $('copied').textContent = `Copied ${rows.length} rows.`; setTimeout(() => $('copied').textContent = '', 2500);
+};
+$('csv').onclick = () => {
+  const q = s => /[",\n]/.test(s) ? `"${String(s).replace(/"/g, '""')}"` : String(s ?? '');
+  const csv = '﻿' + ['Rank,Alliance,Name,Power', ...rows.map(r => [r.rank, r.alliance, r.name, r.power].map(q).join(','))].join('\r\n');
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = 'rankings.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+</script>
+</body>
+</html>
