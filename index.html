@@ -78,7 +78,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:14px}
     </div>
     <details style="margin-top:10px">
       <summary>Tips for screen recordings</summary>
-      <p style="color:var(--muted);font-size:14px;margin:8px 0 0">Start Screen Recording from Control Centre, open the leaderboard and scroll <em>slowly</em> (about one screen per second) from the top to the bottom, then stop. If you scrolled fast, choose 0.3s. If it comes from Google Photos, download the original first (open the video, then Shift+D), then drop the file here.</p>
+      <p style="color:var(--muted);font-size:14px;margin:8px 0 0">Start Screen Recording from Control Centre, open the leaderboard and scroll <em>slowly</em> (about one screen per second) from the top to the bottom, then stop. If you scrolled fast, choose 0.3s. Use the <strong>original</strong> recording (iCloud, USB, or Google Photos: open the video and press Shift+D to download it). Don't send it through WhatsApp first, because that shrinks it to a third of the size and the numbers get misread. A 1-minute recording takes about 4 minutes to read.</p>
     </details>
     <div id="status"></div>
     <progress id="prog" value="0" max="1" hidden></progress>
@@ -217,15 +217,51 @@ function findCards(ctx, W, H) {
     if (c) { if (start < 0) start = y; gap = 0; }
     else if (start >= 0) {
       gap++;
-      if (gap > 3 || y === H) { runs.push([start, y - gap + 1]); start = -1; gap = 0; }
+      if (gap >= 2 || y === H) { runs.push([start, y - gap + 1]); start = -1; gap = 0; }
     }
   }
-  const full = W * 0.10, max = W * 0.22, partialMin = W * 0.085;
-  return runs.map(([a, b]) => ({ top: a, bottom: b, h: b - a, touchesEdge: a <= 2 || b >= H - 3 }))
-    .filter(r => r.h <= max && (r.h >= full || (r.touchesEdge && r.h >= partialMin)));
+  const min = W * 0.10, max = W * 0.22;
+  let cands = runs.map(([a, b]) => ({ top: a, bottom: b, h: b - a, touchesEdge: a <= 2 || b >= H - 3 }))
+    .filter(r => r.h <= max && r.h >= W * 0.06);
+  // All cards are the same height: use the most common height and drop runs that don't fit
+  // (headers merged with a half-hidden card, tab bars…). Cut-off cards at the very top or
+  // bottom of a screenshot are kept as partial.
+  const hs = cands.filter(r => !r.touchesEdge && r.h >= min).map(r => r.h).sort((a, b) => a - b);
+  const fullH = hs.length ? hs[Math.floor(hs.length / 2)] : W * 0.16;
+  // a card glued to a header above it (no gap) shows up as one tall run: keep its bottom card
+  for (const r of runs.map(([a, b]) => ({ top: a, bottom: b, h: b - a }))) {
+    if (r.h > fullH * 1.12 && r.h < fullH * 1.7 && r.top > 2) cands.push({ top: r.bottom - fullH, bottom: r.bottom, h: fullH, touchesEdge: false });
+  }
+  cands.sort((a, b) => a.top - b.top);
+  cands = cands.filter(r => Math.abs(r.h - fullH) <= fullH * 0.12 || (r.touchesEdge && r.h >= fullH * 0.55 && r.h < fullH));
+  // the player's own rank is pinned in a green bar: it's not part of the scrolling sequence
+  for (const r of cands) {
+    const y = Math.round(r.top + r.h / 2), i = (y * W + xs[1]) * 4;
+    r.own = data[i+1] > data[i] + 25 && data[i+1] > data[i+2] + 25;
+  }
+  return { cards: cands, fullH };
 }
 
-function cropCanvas(img, x, y, w, h, scale, mode) {
+// Find the first line of text inside a box (the player name; in layouts with a second
+// "Warzone #…" line underneath, that one is skipped). Returns [y, height] in image pixels.
+function firstTextLine(img, x, y, w, h) {
+  const c = cropCanvas(img, x, y, w, h, 1, 'bin', true), cx = c.getContext('2d', { willReadFrequently: true });
+  const p = cx.getImageData(0, 0, c.width, c.height).data, rows = [];
+  for (let yy = 0; yy < c.height; yy++) {
+    let ink = 0; for (let xx = 0; xx < c.width; xx++) if (p[(yy * c.width + xx) * 4] === 0) ink++;
+    rows.push(ink / c.width);
+  }
+  const bands = []; let s = -1;
+  rows.forEach((v, i) => { const on = v > 0.02; if (on && s < 0) s = i; if ((!on || i === rows.length - 1) && s >= 0) { bands.push([s, on ? i + 1 : i]); s = -1; } });
+  const merged = [];
+  for (const b of bands) { const l = merged[merged.length - 1]; if (l && b[0] - l[1] <= h * 0.04) l[1] = b[1]; else merged.push([...b]); }
+  const line = merged.find(b => b[1] - b[0] >= h * 0.12);
+  if (!line) return [y, h];
+  const pad = (line[1] - line[0]) * 0.3, y0 = Math.max(y, y + line[0] - pad), y1 = Math.min(y + h, y + line[1] + pad);
+  return [y0, y1 - y0];
+}
+
+function cropCanvas(img, x, y, w, h, scale, mode, noPad) {
   const c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(w * scale)); c.height = Math.max(1, Math.round(h * scale));
   const cx = c.getContext('2d', { willReadFrequently: true });
@@ -235,7 +271,7 @@ function cropCanvas(img, x, y, w, h, scale, mode) {
   if (mode === 'outlined') {
     // Rank numbers: white fill with dark outline. Keep only bright white fill as black ink.
     for (let i = 0; i < p.length; i += 4) {
-      const ink = Math.min(p[i], p[i+1], p[i+2]) > 236;
+      const ink = Math.min(p[i], p[i+1], p[i+2]) > 228;
       p[i] = p[i+1] = p[i+2] = ink ? 0 : 255;
     }
   } else if (mode === 'bin') {
@@ -252,7 +288,7 @@ function cropCanvas(img, x, y, w, h, scale, mode) {
     for (let i = 0, j = 0; i < p.length; i += 4, j++) p[i] = p[i+1] = p[i+2] = L[j] <= thr ? 0 : 255;
   }
   cx.putImageData(d, 0, 0);
-  if (mode === 'raw') return c;
+  if (mode === 'raw' || noPad) return c;
   // white margin: Tesseract reads much better when text doesn't touch the edge
   const pad = Math.round(c.height * 0.35), o = document.createElement('canvas');
   o.width = c.width + pad * 2; o.height = c.height + pad * 2;
@@ -307,9 +343,11 @@ function lev(a, b) {
     d[i][j] = Math.min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
   return d[a.length][b.length];
 }
+// letters OCR commonly swaps in these tags, folded together so look-alikes compare equal
+const tagKey = t => t.toLowerCase().replace(/[+1|i]/g, 't').replace(/0/g, 'o').replace(/5/g, 's').replace(/6/g, 'g').replace(/w/g, 'u');
 function normalizeTag(tag, known) {
   if (!tag) return tag;
-  const fix = t => t.toLowerCase().replace(/[+1|i]/g, 't').replace(/0/g, 'o').replace(/5/g, 's');
+  const fix = tagKey;
   let best = null, bestD = 99;
   for (const k of known) {
     const dd = Math.min(lev(tag.toLowerCase(), k.toLowerCase()), lev(fix(tag), fix(k)));
@@ -326,33 +364,35 @@ function fmtPower(s) {
 async function processImage(f, w, known) {
   return processSource(await loadImg(f.url), f.name, w, known);
 }
-async function processSource(img, srcName, w, known) {
+async function processSource(img, srcName, w, known, isVideo) {
   const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(img, 0, 0);
-  const cards = findCards(ctx, W, H);
-  const fullH = cards.filter(k => !k.touchesEdge).map(k => k.h).sort((a, b) => a - b)[0] || W * 0.16;
+  const { cards, fullH } = findCards(ctx, W, H);
 
   const results = await Promise.all(cards.map(async (k) => {
-    const partial = k.h < fullH * 0.92;
+    const partial = k.h < fullH * 0.88;
     // If cut off at the top, the card's real top is above the image; anchor bands to the bottom instead.
     const top = (k.touchesEdge && k.top <= 2 && partial) ? k.bottom - fullH : k.top;
     const band = (a, b) => { const y0 = Math.max(0, Math.round(top + fullH * a)), y1 = Math.min(H, Math.round(top + fullH * b)); return [y0, Math.max(1, y1 - y0)]; };
 
+    // Crops are scaled to a fixed pixel height, so small video frames and full-size
+    // screenshots look the same to the OCR.
     const [ry, rh] = band(0.08, 0.92);
-    const [ny, nh] = band(0.06, 0.52);
+    const [cy, ch] = band(0.06, 0.94);
+    const [ny, nh] = firstTextLine(img, W*0.325, cy, W*0.41, ch);
     const [py, ph] = band(0.22, 0.80);
-    const rankC  = cropCanvas(img, W*0.06, ry, W*0.14, rh, 1.2, 'outlined');
-    const nameReads = Promise.all([2, 3].map(s =>
-      w.name.addJob('recognize', cropCanvas(img, W*0.325, ny, W*0.41, nh, s, 'bin')).then(x => {
+    const rankC  = cropCanvas(img, W*0.06, ry, W*0.14, rh, 170 / rh, 'outlined');
+    const nameReads = Promise.all([110, 165].map(t =>
+      w.name.addJob('recognize', cropCanvas(img, W*0.325, ny, W*0.41, nh, t / nh, 'bin')).then(x => {
         const parts = splitAlliance(cleanName(x.data.text));
         const tagOk = known.some(t => t.toLowerCase() === parts.alliance.toLowerCase());
         return { ...parts, conf: x.data.confidence, score: x.data.confidence + (tagOk ? 25 : 0) };
       })));
     // Tesseract sometimes returns nothing (or one wrong digit) at a given size, so read
     // the number at several sizes and take the majority.
-    const powerReads = Promise.all([0.8, 1.8, 2.2, 2.8].map(s =>
-      w.num.addJob('recognize', cropCanvas(img, W*0.733, py, W*0.245, ph, s, 'bin')).then(x => fmtPower(x.data.text))));
+    const powerReads = Promise.all([80, 180, 220, 280].map(t =>
+      w.num.addJob('recognize', cropCanvas(img, W*0.733, py, W*0.245, ph, t / ph, 'bin')).then(x => fmtPower(x.data.text))));
     const preview = cropCanvas(img, W*0.04, Math.max(0, top), W*0.92, Math.min(fullH, H - Math.max(0, top)), 0.45, 'raw');
 
     const [r, names, reads] = await Promise.all([w.num.addJob('recognize', rankC), nameReads, powerReads]);
@@ -360,18 +400,29 @@ async function processSource(img, srcName, w, known) {
     const tally = {}; reads.filter(v => v.replace(/,/g, '').length >= 4).forEach(v => tally[v] = (tally[v] || 0) + 1);
     const power = Object.entries(tally).sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)[0]?.[0] || '';
     const rankNum = parseInt((r.data.text.match(/\d+/) || [''])[0], 10);
-    return { ocrRank: isNaN(rankNum) ? null : rankNum, rankConf: r.data.confidence,
+    return { own: k.own, ocrRank: isNaN(rankNum) ? null : rankNum, rankConf: r.data.confidence,
              alliance: nm.alliance, name: nm.name, power,
              score: nm.score + (partial ? -40 : 0), unsure: nm.conf < 70, crop: preview.toDataURL('image/jpeg', 0.7), src: srcName };
   }));
 
   // Ranks are consecutive top-to-bottom within one screenshot: vote on the offset so a
   // misread (or a medal icon for 1–3) gets fixed by its neighbours.
-  const votes = {};
-  results.forEach((r, i) => { if (r.ocrRank != null && r.ocrRank > 0 && r.ocrRank < 100000) { const o = r.ocrRank - i; votes[o] = (votes[o] || 0) + 1 + r.rankConf / 100; } });
+  // Position each card by its slot on screen (not its index in the list), so a green
+  // "your rank" row scrolling past inline doesn't shift the numbering of the rows after it.
+  const tops = cards.map(k => k.top), diffs = [];
+  for (let i = 1; i < tops.length; i++) if (!cards[i].own && !cards[i-1].own) diffs.push(tops[i] - tops[i-1]);
+  diffs.sort((a, b) => a - b);
+  const pitch = diffs.length ? diffs[Math.floor(diffs.length / 2)] : fullH * 1.05;
+  results.forEach((r, i) => r.slot = Math.round((tops[i] - tops[0]) / pitch));
+  const seq = results.filter(r => !r.own), votes = {};
+  seq.forEach(r => { if (r.ocrRank != null && r.ocrRank > 0 && r.ocrRank < 100000) { const o = r.ocrRank - r.slot; votes[o] = (votes[o] || 0) + 1 + r.rankConf / 100; } });
   const best = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
-  results.forEach((r, i) => { r.rank = best ? Number(best[0]) + i : r.ocrRank; });
-  return results;
+  // need at least two cards agreeing, otherwise a single misread could invent a rank
+  const trusted = best && (best[1] > 2.05 || seq.length <= 2);
+  seq.forEach(r => { r.rank = trusted ? Number(best[0]) + r.slot : null; });
+  results.filter(r => r.own).forEach(r => { r.rank = r.ocrRank; r.score -= 20; });
+  // video frames are plentiful, so drop anything we couldn't place rather than list it
+  return results.filter(r => r.rank != null || (!isVideo && !r.own));
 }
 
 $('run').onclick = async () => {
@@ -389,7 +440,7 @@ $('run').onclick = async () => {
           let n = 0;
           await videoFrames(f, async (frame) => {
             n++; setStatus(`Video ${f.name}: reading frame ${n}…`);
-            all.push(...await processSource(frame, f.name, w, known));
+            all.push(...await processSource(frame, f.name, w, known, true));
           }, p => prog.value = i + p);
         } else {
           setStatus(`Reading screenshot ${i + 1} of ${files.length}…`);
@@ -401,25 +452,80 @@ $('run').onclick = async () => {
     // De-duplicate by rank. The same player is often read several times (overlapping
     // screenshots, many video frames): take the power most reads agree on, then the
     // clearest name among those reads.
+    // the pinned "your rank" bar is read in every video frame: trust the rank most frames agree on
+    const own = all.filter(r => r.own), ownT = {};
+    own.forEach(r => { if (r.rank != null) ownT[r.rank] = (ownT[r.rank] || 0) + 1; });
+    const ownRank = Object.entries(ownT).sort((a, b) => b[1] - a[1])[0]?.[0];
+    own.forEach(r => r.rank = ownRank != null ? Number(ownRank) : null);
     const groups = new Map(), unranked = [];
     for (const r of all) {
       if (r.rank == null) { unranked.push(r); continue; }
       if (!groups.has(r.rank)) groups.set(r.rank, []);
       groups.get(r.rank).push(r);
     }
-    const byRank = new Map();
+    // power candidates per rank, most-read first
+    const cand = new Map();
     for (const [rank, list] of groups) {
       const tally = {}; list.forEach(r => { if (r.power) tally[r.power] = (tally[r.power] || 0) + 1 + (r.score > 0 ? 0.01 : 0); });
-      const pw = Object.entries(tally).sort((a, b) => b[1] - a[1])[0]?.[0];
-      const pool = pw ? list.filter(r => r.power === pw) : list;
-      byRank.set(rank, pool.sort((a, b) => b.score - a.score)[0]);
+      cand.set(rank, Object.entries(tally).sort((a, b) => b[1] - a[1]));
+    }
+    const pick = new Map([...cand].map(([k, c]) => [k, 0]));
+    const cur = rank => cand.get(rank)[pick.get(rank)];
+    // A power can only belong to one player: if a frame's ranks were shifted by one, the
+    // same player lands on two ranks. The rank with fewer reads moves to its next candidate.
+    for (let pass = 0; pass < 5; pass++) {
+      const owner = new Map(); let changed = false;
+      for (const rank of cand.keys()) {
+        const c = cur(rank); if (!c) continue;
+        const o = owner.get(c[0]);
+        if (o == null) { owner.set(c[0], rank); continue; }
+        const loser = cur(o)[1] >= c[1] ? rank : o;
+        if (loser === o) owner.set(c[0], rank);
+        pick.set(loser, pick.get(loser) + 1); changed = true;
+      }
+      if (!changed) break;
+    }
+    // Power falls as rank rises. If the chosen value breaks that but another read fits
+    // between the neighbours, use it (fixes 4↔6 style digit misreads).
+    const num = s => Number(String(s).replace(/\D/g, ''));
+    const ranksSorted = [...cand.keys()].sort((a, b) => a - b);
+    ranksSorted.forEach((rank, i) => {
+      const c = cur(rank); if (!c) return;
+      const above = i > 0 && cur(ranksSorted[i-1]) ? num(cur(ranksSorted[i-1])[0]) : Infinity;
+      const below = i < ranksSorted.length - 1 && cur(ranksSorted[i+1]) ? num(cur(ranksSorted[i+1])[0]) : 0;
+      const v = num(c[0]);
+      if (v <= above && v >= below) return;
+      const alt = cand.get(rank).findIndex(([p]) => num(p) <= above && num(p) >= below);
+      if (alt >= 0) pick.set(rank, alt);
+    });
+    const taken = new Set([...cand.keys()].map(k => cur(k)?.[0]).filter(Boolean));
+    const byRank = new Map();
+    for (const [rank, list] of groups) {
+      const pw = cur(rank)?.[0];
+      if (pw) { byRank.set(rank, list.filter(r => r.power === pw).sort((a, b) => (!!b.name - !!a.name) || b.score - a.score)[0]); continue; }
+      // every read here belonged to a neighbour: keep the row (so the rank isn't silently
+      // missing) but blank, for the user to fill in
+      const own = list.filter(r => !r.power || !taken.has(r.power)).sort((a, b) => b.score - a.score)[0];
+      byRank.set(rank, own ? { ...own, power: '' } : { ...list[0], alliance: '', name: '', power: '', unsure: true });
     }
     // also learn tags that appear often in this batch
-    const counts = {}; all.forEach(r => { if (r.alliance) counts[r.alliance] = (counts[r.alliance] || 0) + 1; });
-    const learned = Object.entries(counts).filter(([t, c]) => c >= 3 && !known.some(k => k.toLowerCase() === t.toLowerCase())).map(([t]) => t);
-    const tagList = [...known, ...learned];
+    // Group look-alike reads ("106"/"tOG", "Maul"/"MauL") and use the most common spelling
+    // that contains letters; a tag typed in the box always wins.
+    const byKey = {};
+    all.forEach(r => { if (r.alliance) { const k = tagKey(r.alliance); (byKey[k] ||= {})[r.alliance] = (byKey[k][r.alliance] || 0) + 1; } });
+    const canon = {};
+    for (const [k, vars] of Object.entries(byKey)) {
+      const total = Object.values(vars).reduce((a, b) => a + b, 0);
+      const typed = known.find(t => tagKey(t) === k);
+      if (typed) { canon[k] = typed; continue; }
+      if (total < 3) continue;
+      const letters = s => (s.match(/[a-z]/gi) || []).length;
+      canon[k] = Object.entries(vars).sort((a, b) => letters(b[0]) - letters(a[0]) || b[1] - a[1])[0][0];
+    }
+    const tagList = [...new Set([...known, ...Object.values(canon)])];
+    const fixTag = t => !t ? t : canon[tagKey(t)] || normalizeTag(t, tagList);
     rows = [...[...byRank.values()].sort((a, b) => a.rank - b.rank), ...unranked]
-      .map(r => ({ rank: r.rank ?? '', alliance: normalizeTag(r.alliance, tagList), name: r.name, power: r.power, crop: r.crop, unsure: r.unsure }));
+      .map(r => ({ rank: r.rank ?? '', alliance: fixTag(r.alliance), name: r.name, power: r.power, crop: r.crop, unsure: r.unsure }));
     setStatus((errors.length ? errors.join(' ') + ' ' : '') + `Done: ${rows.length} players found. Check the highlighted rows and fix anything by clicking the text.`);
     if (rows.length) render();
   } catch (e) {
