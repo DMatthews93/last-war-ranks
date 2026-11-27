@@ -348,7 +348,7 @@ function lev(a, b) {
   return d[a.length][b.length];
 }
 // letters OCR commonly swaps in these tags, folded together so look-alikes compare equal
-const tagKey = t => t.toLowerCase().replace(/[+1|i]/g, 't').replace(/0/g, 'o').replace(/5/g, 's').replace(/6/g, 'g').replace(/w/g, 'u');
+const tagKey = t => t.toLowerCase().replace(/[+1|i]/g, 't').replace(/[0d]/g, 'o').replace(/5/g, 's').replace(/6/g, 'g').replace(/w/g, 'u').replace(/[8r]/g, 'b');
 function normalizeTag(tag, known) {
   if (!tag) return tag;
   const fix = tagKey;
