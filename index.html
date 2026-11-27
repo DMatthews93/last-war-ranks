@@ -333,8 +333,12 @@ function cleanName(s) {
 function splitAlliance(text) {
   const m = text.match(/^[^\[\(\{A-Za-z0-9]*[\[\(\{|]\s*([A-Za-z0-9+]{2,5})\s*[\]\)\}|]\s*(.*)$/)
          || text.match(/^[^A-Za-z0-9]*([A-Za-z0-9+]{3})[\]\)\}|]\s*(.*)$/);
-  if (!m) return { alliance: '', name: text.replace(/^[^\p{L}\p{N}]+/u, '') };
-  return { alliance: m[1], name: m[2].trim() };
+  if (m) return { alliance: m[1], name: m[2].trim() };
+  // garbled tag but a closing bracket near the start, e.g. "0ㅁ0016] Wolfen69": the part
+  // after the bracket is still the name; the tag is fixed later by voting across frames
+  const g = text.match(/^([^\]]{1,8})\]\s*(.+)$/);
+  if (g) return { alliance: g[1].replace(/[^A-Za-z0-9]/g, '').slice(0, 5), name: g[2].trim() };
+  return { alliance: '', name: text.replace(/^[^\p{L}\p{N}]+/u, '') };
 }
 function lev(a, b) {
   const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
@@ -385,9 +389,9 @@ async function processSource(img, srcName, w, known, isVideo) {
     const rankC  = cropCanvas(img, W*0.06, ry, W*0.14, rh, 170 / rh, 'outlined');
     const nameReads = Promise.all([110, 165].map(t =>
       w.name.addJob('recognize', cropCanvas(img, W*0.325, ny, W*0.41, nh, t / nh, 'bin')).then(x => {
-        const parts = splitAlliance(cleanName(x.data.text));
+        const raw = cleanName(x.data.text), parts = splitAlliance(raw);
         const tagOk = known.some(t => t.toLowerCase() === parts.alliance.toLowerCase());
-        return { ...parts, conf: x.data.confidence, score: x.data.confidence + (tagOk ? 25 : 0) };
+        return { ...parts, raw, conf: x.data.confidence, score: x.data.confidence + (tagOk ? 25 : 0) };
       })));
     // Tesseract sometimes returns nothing (or one wrong digit) at a given size, so read
     // the number at several sizes and take the majority.
@@ -401,7 +405,7 @@ async function processSource(img, srcName, w, known, isVideo) {
     const power = Object.entries(tally).sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)[0]?.[0] || '';
     const rankNum = parseInt((r.data.text.match(/\d+/) || [''])[0], 10);
     return { own: k.own, ocrRank: isNaN(rankNum) ? null : rankNum, rankConf: r.data.confidence,
-             alliance: nm.alliance, name: nm.name, power,
+             alliance: nm.alliance, name: nm.name, raw: nm.raw, power,
              score: nm.score + (partial ? -40 : 0), unsure: nm.conf < 70, crop: preview.toDataURL('image/jpeg', 0.7), src: srcName };
   }));
 
@@ -498,19 +502,9 @@ $('run').onclick = async () => {
       const alt = cand.get(rank).findIndex(([p]) => num(p) <= above && num(p) >= below);
       if (alt >= 0) pick.set(rank, alt);
     });
-    const taken = new Set([...cand.keys()].map(k => cur(k)?.[0]).filter(Boolean));
-    const byRank = new Map();
-    for (const [rank, list] of groups) {
-      const pw = cur(rank)?.[0];
-      if (pw) { byRank.set(rank, list.filter(r => r.power === pw).sort((a, b) => (!!b.name - !!a.name) || b.score - a.score)[0]); continue; }
-      // every read here belonged to a neighbour: keep the row (so the rank isn't silently
-      // missing) but blank, for the user to fill in
-      const own = list.filter(r => !r.power || !taken.has(r.power)).sort((a, b) => b.score - a.score)[0];
-      byRank.set(rank, own ? { ...own, power: '' } : { ...list[0], alliance: '', name: '', power: '', unsure: true });
-    }
-    // also learn tags that appear often in this batch
-    // Group look-alike reads ("106"/"tOG", "Maul"/"MauL") and use the most common spelling
-    // that contains letters; a tag typed in the box always wins.
+    // Learn the alliance tags in this batch. Look-alike reads ("106"/"tOG", "Maul"/"MauL")
+    // are grouped and the most common spelling with the most letters wins; a tag typed in
+    // the box always wins.
     const byKey = {};
     all.forEach(r => { if (r.alliance) { const k = tagKey(r.alliance); (byKey[k] ||= {})[r.alliance] = (byKey[k][r.alliance] || 0) + 1; } });
     const canon = {};
@@ -520,12 +514,49 @@ $('run').onclick = async () => {
       if (typed) { canon[k] = typed; continue; }
       if (total < 3) continue;
       const letters = s => (s.match(/[a-z]/gi) || []).length;
-      canon[k] = Object.entries(vars).sort((a, b) => letters(b[0]) - letters(a[0]) || b[1] - a[1])[0][0];
+      const best = Object.entries(vars).sort((a, b) => letters(b[0]) - letters(a[0]) || b[1] - a[1])[0][0];
+      if (letters(best) && /^[A-Za-z0-9]{2,5}$/.test(best)) canon[k] = best;
     }
-    const tagList = [...new Set([...known, ...Object.values(canon)])];
-    const fixTag = t => !t ? t : canon[tagKey(t)] || normalizeTag(t, tagList);
+    const tagList = [...new Set([...known, ...Object.values(canon)])].sort((a, b) => b.length - a.length);
+    const fixTag = t => !t ? '' : canon[tagKey(t)] || normalizeTag(t, tagList);
+    // Re-split each read using the known tags, which rescues reads where the brackets were
+    // garbled, e.g. "ORRIANDERSON" -> ORR + ANDERSON.
+    for (const r of all) {
+      r.tag = fixTag(r.alliance);
+      if (tagList.includes(r.tag)) continue;
+      const s = (r.raw || '').replace(/^[^A-Za-z0-9]+/, '');
+      for (const t of tagList) {
+        if (tagKey(s.slice(0, t.length)) === tagKey(t) && /^[\]\)\}|Il1J!]/.test(s.slice(t.length))) {
+          r.tag = t; r.name = s.slice(t.length + 1).trim(); break;
+        }
+      }
+    }
+    // Every frame that showed a player gets a vote, so one blurry frame can't win on its own.
+    const vote = (list, get, weight) => {
+      const t = new Map();
+      list.forEach(r => { const v = get(r); if (v) t.set(v, (t.get(v) || 0) + weight(r, v)); });
+      return [...t].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+    };
+    const merge = (list, power) => {
+      const best = list.slice().sort((a, b) => (!!b.name - !!a.name) || b.score - a.score)[0];
+      return { ...best, power,
+        tag: vote(list, r => r.tag, (r, v) => tagList.includes(v) ? 1 : 0.3),
+        name: vote(list, r => r.name, r => 1 + Math.max(0, r.score) / 200) || best.name,
+        unsure: list.every(r => r.unsure) };
+    };
+    const taken = new Set([...cand.keys()].map(k => cur(k)?.[0]).filter(Boolean));
+    const byRank = new Map();
+    for (const [rank, list] of groups) {
+      const pw = cur(rank)?.[0];
+      if (pw) { byRank.set(rank, merge(list.filter(r => r.power === pw), pw)); continue; }
+      // every read here belonged to a neighbour: keep the row (so the rank isn't silently
+      // missing) but blank, for the user to fill in
+      const mine = list.filter(r => !r.power || !taken.has(r.power));
+      byRank.set(rank, mine.length ? merge(mine, '') : { ...list[0], tag: '', name: '', power: '', unsure: true });
+    }
+    unranked.forEach(r => { r.tag = r.tag ?? fixTag(r.alliance); });
     rows = [...[...byRank.values()].sort((a, b) => a.rank - b.rank), ...unranked]
-      .map(r => ({ rank: r.rank ?? '', alliance: fixTag(r.alliance), name: r.name, power: r.power, crop: r.crop, unsure: r.unsure }));
+      .map(r => ({ rank: r.rank ?? '', alliance: r.tag, name: r.name, power: r.power, crop: r.crop, unsure: r.unsure }));
     setStatus((errors.length ? errors.join(' ') + ' ' : '') + `Done: ${rows.length} players found. Check the highlighted rows and fix anything by clicking the text.`);
     if (rows.length) render();
   } catch (e) {
