@@ -303,11 +303,20 @@ function cropCanvas(img, x, y, w, h, scale, mode, noPad) {
 let workers = null, workersCjk = null;
 async function getWorkers(cjk) {
   if (workers && workersCjk === cjk) return workers;
-  if (workers) await Promise.all([workers.num.terminate(), workers.name.terminate()]);
+  if (workers) await Promise.all([workers.num, workers.name, ...Object.values(workers.extra)].map(s => s.terminate()));
   const n = Math.max(1, Math.min(3, (navigator.hardwareConcurrency || 4) >> 1));
-  const num = Tesseract.createScheduler(), name = Tesseract.createScheduler();
+  const num = Tesseract.createScheduler(), name = Tesseract.createScheduler(), extra = {}, jobsExtra = [];
+  // single-language readers for stitching mixed-script names (see mergeScripts)
+  if (cjk) for (const l of ['kor', 'jpn', 'chi_sim', 'chi_tra']) {
+    extra[l] = Tesseract.createScheduler();
+    for (let i = 0; i < Math.max(1, n - 1); i++) jobsExtra.push((async () => {
+      const w = await Tesseract.createWorker(l, 1);
+      await w.setParameters({ tessedit_pageseg_mode: '7', preserve_interword_spaces: '1' });
+      extra[l].addWorker(w);
+    })());
+  }
   const langs = cjk ? 'eng+kor+jpn+chi_sim' : 'eng';
-  setStatus(cjk ? 'Loading text recognition (first time downloads ~25 MB of language data, then it is cached)…' : 'Loading text recognition…');
+  setStatus(cjk ? 'Loading text recognition (first time downloads ~30 MB of language data, then it is cached)…' : 'Loading text recognition…');
   const jobs = [];
   for (let i = 0; i < n; i++) {
     jobs.push((async () => {
@@ -321,8 +330,8 @@ async function getWorkers(cjk) {
       name.addWorker(w);
     })());
   }
-  await Promise.all(jobs);
-  workers = { num, name }; workersCjk = cjk;
+  await Promise.all([...jobs, ...jobsExtra]);
+  workers = { num, name, extra }; workersCjk = cjk;
   return workers;
 }
 
@@ -362,6 +371,121 @@ function normalizeTag(tag, known) {
   }
   return best && bestD <= 1 ? best : tag;
 }
+// ---------- mixed-script names ----------
+// One reader loaded with English+Korean+Japanese+Chinese mostly behaves like an English
+// reader, so "BasedAF베이스드" comes out as "BasedAFH||0|AC". Single-language readers are
+// excellent on their own script. So: read the name with each, then stitch by position,
+// keeping the combined reader's English and swapping in a Korean/Japanese/Chinese run
+// where that run is confident (or two readers agree) and the English there is doubtful.
+const scriptOf = ch => /[가-힯]/.test(ch) ? 'hangul' : /[぀-ヿ]/.test(ch) ? 'kana'
+  : /[㐀-鿿豈-﫿]/.test(ch) ? 'han' : 'latin';
+const NATIVE = { kor: ['hangul'], jpn: ['kana', 'han'], chi_sim: ['han'], chi_tra: ['han'], base: ['hangul', 'kana', 'han'] };
+function mergeScripts(base, extras) {
+  const ov = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+  const near = (a, b) => ov(a.x0, a.x1, b.x0, b.x1) > 0.3 * Math.min(a.x1 - a.x0, b.x1 - b.x0);
+  const hs = base.symbols.map(s => s.bbox.y1 - s.bbox.y0).sort((a, b) => a - b);
+  const th = hs[Math.floor(hs.length / 2)] || 80;   // text height
+  // Readers sometimes report one character as spanning half the line: trim such a box to
+  // where the next character starts.
+  const fixBoxes = data => {
+    const all = data.words.flatMap(w => w.symbols.filter(s => s.text.trim()));
+    const fixed = new Map();
+    all.forEach((s, i) => {
+      let { x0, x1 } = s.bbox;
+      if (x1 - x0 > 1.6 * th) { const nx = all.slice(i + 1).find(t => t.bbox.x0 > x0 + 0.3 * th); x1 = Math.min(nx ? nx.bbox.x0 : x1, x0 + 1.2 * th); }
+      fixed.set(s, { ...s, bbox: { ...s.bbox, x0, x1 } });
+    });
+    return { ...data, words: data.words.map(w => ({ ...w, symbols: w.symbols.map(s => fixed.get(s) || s) })) };
+  };
+  base = fixBoxes(base); extras = Object.fromEntries(Object.entries(extras).map(([k, d]) => [k, fixBoxes(d)]));
+  // runs of consecutive CJK words from each reader
+  const runs = [];
+  const add = (data, eng) => {
+    let cur = null;
+    for (const w of data.words) {
+      const syms = w.symbols.filter(s => s.text.trim());
+      if (!syms.length || !syms.every(s => NATIVE[eng.split('@')[0]].includes(scriptOf(s.text)))) { cur = null; continue; }
+      const fam = syms.some(s => scriptOf(s.text) === 'hangul') ? 'ko' : 'cj';
+      if (!cur || cur.fam !== fam) { cur = { eng, fam, syms: [], wcs: [] }; runs.push(cur); }
+      cur.syms.push(...syms); cur.wcs.push(w.confidence);
+    }
+  };
+  add(base, 'base'); for (const [eng, d] of Object.entries(extras)) add(d, eng);
+  for (const r of runs) {
+    r.x0 = Math.min(...r.syms.map(s => s.bbox.x0)); r.x1 = Math.max(...r.syms.map(s => s.bbox.x1));
+    r.wc = r.wcs.reduce((a, b) => a + b, 0) / r.wcs.length; r.sm = r.syms.reduce((a, s) => a + s.confidence, 0) / r.syms.length;
+  }
+  // agreement = the combined reader saw the same script here, or two readers saw the same character here
+  // the two Chinese readers make the same mistakes, so they count as one opinion (as do
+  // two sizes from the same reader)
+  const group = e => e.startsWith('chi') ? 'zh' : e.split('@')[0];
+  for (const r of runs) {
+    r.agree = runs.some(o => o !== r && group(o.eng) !== group(r.eng) && near(r, o) && ((o.eng === 'base' || r.eng === 'base') ? o.fam === r.fam
+      : r.syms.some(s => o.syms.some(t => t.text === s.text && ov(s.bbox.x0, s.bbox.x1, t.bbox.x0, t.bbox.x1) > 0))));
+    r.score = r.sm + r.wc / 2 + (r.agree ? 40 : 0) + 4 * Math.min(r.syms.length, 5);
+  }
+  const acc = [];
+  // A lone character from one reader is easy to hallucinate inside an English word: it needs
+  // a second opinion, unless it's very confident and only replaces digits/symbols.
+  const baseLetters = base.words.flatMap(w => w.symbols.filter(s => /[A-Za-z]/.test(s.text)).map(s => s.bbox));
+  const onLetters = r => baseLetters.some(b => ov(b.x0, b.x1, r.x0, r.x1) > 0.4 * (b.x1 - b.x0));
+  const passes = r => r.agree || (r.wc >= 70 && r.syms.length > 1) || (r.wc >= 88 && !onLetters(r));
+  // Hangul is unmistakable when the Korean reader is sure of it; Chinese/Japanese readers
+  // looking at Hangul produce look-alike characters, so they're vetoed there.
+  const sureKo = runs.filter(r => r.eng.startsWith('kor') && r.wc >= 85 && r.syms.length >= 2);
+  const vetoed = r => r.fam === 'cj' && sureKo.some(k => near(k, r));
+  for (const r of runs.filter(r => passes(r) && !vetoed(r)).sort((a, b) => b.score - a.score))
+    if (!acc.some(a => near(a, r))) acc.push(r);
+  // English letters: kept if confident, or if another reader also confidently read English there
+  const latinBoxes = Object.values(extras).flatMap(d => d.words
+    .filter(w => w.confidence >= 75 && w.symbols.every(s => scriptOf(s.text) === 'latin')).flatMap(w => w.symbols.map(s => s.bbox)));
+  // the bracketed alliance tag at the start is never touched (it's matched separately)
+  const baseSyms = base.words.flatMap(w => w.symbols.filter(s => s.text.trim()));
+  const close = baseSyms.slice(0, 9).findIndex(s => s.text === ']');
+  const tagEnd = close >= 0 ? baseSyms[close].bbox.x1 : -1;
+  const kept = [];
+  base.words.forEach((w, wi) => {
+    const syms = w.symbols.filter(s => s.text.trim() && scriptOf(s.text) === 'latin').filter(s =>
+      s.bbox.x1 <= tagEnd || w.confidence >= 85 || latinBoxes.some(b => ov(b.x0, b.x1, s.bbox.x0, s.bbox.x1) > 0.5 * (s.bbox.x1 - s.bbox.x0))
+      || !acc.some(a => a.syms.some(t => ov(t.bbox.x0, t.bbox.x1, s.bbox.x0, s.bbox.x1) > 0.4 * (s.bbox.x1 - s.bbox.x0))));
+    if (!syms.length) return;
+    const x0 = Math.min(...syms.map(s => s.bbox.x0)), x1 = Math.max(...syms.map(s => s.bbox.x1));
+    // a short doubtful scrap of digits/symbols pressed against a CJK run is a misread of its first character
+    const scrap = w.confidence < 85 && !syms.some(s => /[A-Za-z]/.test(s.text)) && x1 - x0 < 1.5 * th
+      && acc.some(a => (a.x0 - x1 >= -5 && a.x0 - x1 < 0.5 * th) || (x0 - a.x1 >= -5 && x0 - a.x1 < 0.5 * th));
+    if (!scrap) syms.forEach(s => kept.push({ t: s.text, x0: s.bbox.x0, x1: s.bbox.x1, w: wi, wc: w.confidence }));
+  });
+  // a CJK run on top of English letters we're keeping is a false reading of those letters
+  const accOk = acc.filter(a => a.x0 >= tagEnd - 0.3 * th && kept.reduce((t, k) => t + ov(a.x0, a.x1, k.x0, k.x1), 0) < 0.3 * (a.x1 - a.x0));
+  // a lone symbol (| ! ' etc.) wedged against CJK text is a fragment of a character
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const k = kept[i];
+    if (k.x1 <= tagEnd) continue;
+    const touches = a => k.x1 > a.x0 - 0.3 * th && k.x0 < a.x1 + 0.3 * th;
+    const cjkSyms = accOk.filter(a => a.fam === 'cj').flatMap(a => a.syms);
+    // ...and so is a doubtful lone letter sandwiched between two Chinese/Japanese characters
+    // (not Korean: Korean names often mix in Latin letters, e.g. 볼스n님)
+    const sandwiched = k.wc < 60 && cjkSyms.some(s => s.bbox.x1 <= k.x0 + 0.3 * th && k.x0 - s.bbox.x1 < 0.4 * th)
+      && cjkSyms.some(s => s.bbox.x0 >= k.x1 - 0.3 * th && s.bbox.x0 - k.x1 < 0.4 * th);
+    if ((!/[A-Za-z0-9]/.test(k.t) && accOk.some(touches)) || sandwiched) kept.splice(i, 1);
+  }
+  const items = [...kept, ...accOk.flatMap(a => a.syms.map(s => ({ t: s.text, x0: s.bbox.x0, x1: s.bbox.x1, w: 'c' })))]
+    .sort((a, b) => (a.x0 + a.x1) - (b.x0 + b.x1));
+  const wide = c => c.charCodeAt(0) > 0x2e80;
+  let out = '';
+  items.forEach((it, i) => {
+    const p = items[i - 1];
+    if (p) {
+      const gap = it.x0 - p.x1;
+      const sp = (p.w !== 'c' && it.w !== 'c' && !wide(p.t) && !wide(it.t)) ? p.w !== it.w
+        : (p.w === 'c' && it.w === 'c') ? gap > 0.7 * th : gap > 0.35 * th;
+      if (sp) out += ' ';
+    }
+    out += it.t;
+  });
+  return out;
+}
+
 function fmtPower(s) {
   const digits = (s.match(/[\d,]+/g) || []).sort((a, b) => b.replace(/,/g,'').length - a.replace(/,/g,'').length)[0] || '';
   const n = digits.replace(/,/g, '');
@@ -390,12 +514,14 @@ async function processSource(img, srcName, w, known, isVideo) {
     const [ny, nh] = firstTextLine(img, W*0.325, cy, W*0.41, ch);
     const [py, ph] = band(0.22, 0.80);
     const rankC  = cropCanvas(img, W*0.06, ry, W*0.14, rh, 170 / rh, 'outlined');
-    const nameReads = Promise.all([110, 165].map(t =>
-      w.name.addJob('recognize', cropCanvas(img, W*0.325, ny, W*0.41, nh, t / nh, 'bin')).then(x => {
+    const nameReads = Promise.all([110, 165].map(t => {
+      const canvas = cropCanvas(img, W*0.325, ny, W*0.41, nh, t / nh, 'bin');
+      return w.name.addJob('recognize', canvas, {}, { blocks: true }).then(x => {
         const raw = cleanName(x.data.text), parts = splitAlliance(raw);
         const tagOk = known.some(t => t.toLowerCase() === parts.alliance.toLowerCase());
-        return { ...parts, raw, conf: x.data.confidence, score: x.data.confidence + (tagOk ? 25 : 0) };
-      })));
+        return { ...parts, raw, data: x.data, canvas, conf: x.data.confidence, score: x.data.confidence + (tagOk ? 25 : 0) };
+      });
+    }));
     // Tesseract sometimes returns nothing (or one wrong digit) at a given size, so read
     // the number at several sizes and take the majority.
     const powerReads = Promise.all([80, 180, 220, 280].map(t =>
@@ -404,7 +530,37 @@ async function processSource(img, srcName, w, known, isVideo) {
     const preview = cropCanvas(img, W*0.04, Math.max(0, top), W*0.92, Math.min(fullH, H - Math.max(0, top)), Math.min(1, 640 / (W*0.92)), 'raw');
 
     const [r, names, reads] = await Promise.all([w.num.addJob('recognize', rankC), nameReads, powerReads]);
-    const nm = names.sort((a, b) => b.score - a.score)[0];
+    const large = names[1];   // the 165px read: the per-language merge is tuned on this size
+    const nm = names.slice().sort((a, b) => b.score - a.score)[0];
+    // Only names that look doubtful (or already contain CJK) get the extra per-language reads;
+    // clean English names skip it, which keeps this fast.
+    const extras = Object.entries(w.extra);
+    if (extras.length && names.some(n => n.data.words.some(x => x.confidence < 85 || /[^\x00-\x7f]/.test(x.text)))) {
+      // Korean reads best from the black-and-white crop; Chinese characters lose their fine
+      // strokes in black-and-white, so Chinese (and Japanese kanji) also get greyscale crops at two sizes.
+      const variants = [['kor', 165, 'bin'], ['jpn', 165, 'bin'], ['jpn', 240, 'gray'],
+        ['chi_sim', 110, 'gray'], ['chi_sim', 240, 'gray'], ['chi_tra', 110, 'gray'], ['chi_tra', 240, 'gray']];
+      const padOf = s => Math.round(Math.round(nh * s) * 0.35), sb = 165 / nh, pb = padOf(sb);
+      const ex = {};
+      await Promise.all(variants.filter(([l]) => w.extra[l]).map(([l, t, mode]) => {
+        const sa = t / nh, pa = padOf(sa), map = v => (v - pa) / sa * sb + pb;
+        const canvas = t === 165 && mode === 'bin' ? large.canvas : cropCanvas(img, W*0.325, ny, W*0.41, nh, sa, mode);
+        return w.extra[l].addJob('recognize', canvas, {}, { blocks: true }).then(x => {
+          // put every box into the 165px crop's coordinates so readers can be lined up
+          const fix = b => ({ x0: map(b.x0), x1: map(b.x1), y0: map(b.y0), y1: map(b.y1) });
+          ex[`${l}@${t}${mode}`] = { ...x.data, words: x.data.words.map(wd => ({ ...wd, bbox: fix(wd.bbox),
+            symbols: wd.symbols.map(sy => ({ ...sy, bbox: fix(sy.bbox) })) })) };
+        });
+      }));
+      const merged = cleanName(mergeScripts(large.data, ex));
+      // only the name is taken from the merge, and only when it found CJK; the tag and
+      // plain-English names keep the best ordinary read
+      if (/[぀-ヿ㐀-鿿가-힯豈-﫿]/.test(merged)) {
+        const parts = splitAlliance(merged);
+        nm.name = parts.name;
+        nm.raw = nm.alliance ? `[${nm.alliance}] ${parts.name}` : merged;
+      }
+    }
     const tally = {}; reads.filter(v => v.replace(/,/g, '').length >= 4).forEach(v => tally[v] = (tally[v] || 0) + 1);
     const power = Object.entries(tally).sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)[0]?.[0] || '';
     const rankNum = parseInt((r.data.text.match(/\d+/) || [''])[0], 10);
